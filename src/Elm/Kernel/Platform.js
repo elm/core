@@ -4,7 +4,7 @@ import Elm.Kernel.Debug exposing (crash)
 import Elm.Kernel.Json exposing (run, wrap, unwrap, errorToString)
 import Elm.Kernel.List exposing (Cons, Nil)
 import Elm.Kernel.Process exposing (sleep)
-import Elm.Kernel.Scheduler exposing (andThen, binding, rawSend, rawSpawn, receive, send, succeed)
+import Elm.Kernel.Scheduler exposing (andThen, binding, enqueue, rawSend, rawSpawn, receive, send, succeed)
 import Elm.Kernel.Utils exposing (Tuple0)
 import Result exposing (isOk)
 
@@ -15,16 +15,29 @@ import Result exposing (isOk)
 // PROGRAMS
 
 
-var _Platform_worker = F4(function(impl, flagDecoder, debugMetadata, args)
+var _Platform_worker = F3(function(impl, flagDecoder, debugMetadata)
 {
-	return _Platform_initialize(
-		flagDecoder,
-		args,
-		impl.__$init,
-		impl.__$update,
-		impl.__$subscriptions,
-		function() { return function() {} }
-	);
+	var init = function(args)
+	{
+		return _Platform_initialize(
+			flagDecoder,
+			args,
+			null,
+			null,
+			null,
+			function() { return function() {} },
+			impl
+		);
+	};
+
+	/**__DEBUG/
+	init.hotReloadData = {
+		__$impl: impl,
+		__$platform_effectManagers: _Platform_effectManagers
+	};
+	//*/
+
+	return init;
 });
 
 
@@ -32,26 +45,195 @@ var _Platform_worker = F4(function(impl, flagDecoder, debugMetadata, args)
 // INITIALIZE A PROGRAM
 
 
-function _Platform_initialize(flagDecoder, args, init, update, subscriptions, stepperBuilder)
+function _Platform_initialize(flagDecoder, args, _init, _update, _subscriptions, stepperBuilder, impl)
 {
+	// Old versions of elm/browser do not send the `impl` – instead, they send parts of it separately.
+	// Sending the whole object is required for hot reloading.
+	if (!impl)
+	{
+		impl = {
+			__$init: _init,
+			__$update: _update,
+			__$subscriptions: _subscriptions
+		};
+	}
+
 	var result = A2(__Json_run, flagDecoder, __Json_wrap(args ? args['flags'] : undefined));
 	__Result_isOk(result) || __Debug_crash(2 /**__DEBUG/, __Json_errorToString(result.a) /**/);
 	var managers = {};
-	var initPair = init(result.a);
+	var initPair = impl.__$init(result.a);
 	var model = initPair.a;
-	var stepper = stepperBuilder(sendToApp, model);
+	var stepper = stepperBuilder(sendToApp, model, true);
 	var ports = _Platform_setupEffects(managers, sendToApp);
+	var stopped = false;
 
 	function sendToApp(msg, viewMetadata)
 	{
-		var pair = A2(update, msg, model);
-		stepper(model = pair.a, viewMetadata);
-		_Platform_enqueueEffects(managers, pair.b, subscriptions(model));
+		if (stopped)
+		{
+			return;
+		}
+		var pair = A2(impl.__$update, msg, model);
+		model = pair.a;
+		_Platform_pushEffects(managers, pair.b, impl.__$subscriptions(model));
+		stepper(model, viewMetadata);
+		_Platform_drainEffects();
 	}
 
-	_Platform_enqueueEffects(managers, initPair.b, subscriptions(model));
+	// Queue `Cmd`s from `init`, and `subscriptions` for the first time. They run after the initial draw.
+	_Platform_pushEffects(managers, initPair.b, impl.__$subscriptions(model));
 
-	return ports ? { ports: ports } : {};
+	// Initial draw. This used to be done as a side effect of calling `stepperBuilder`.
+	// `stepper.__$shutdown` was introduced at the same time as moving the draw call here,
+	// so we can use that to know if we should draw or not. Drawing here has two benefits:
+	// Firstly, it’s easier to understand. No hidden side effects. The effects are concentrated here.
+	// Secondly, drawing can have side effects, because of custom elements. Their `connectedCallback`s
+	// fire while drawing, and can dispatch (synchronous) events which cause an update. That won’t
+	// work if the draw happened during `stepperBuilder`, since `stepper` won’t be defined here yet.
+	if (stepper.__$shutdown)
+	{
+		stepper(model, true);
+	}
+
+	_Platform_drainEffects();
+
+	var detachedDomNode = undefined;
+	var detaching = false;
+	var detachCallbacks = [];
+
+	var detachView = function(callback)
+	{
+		if (detachedDomNode !== undefined)
+		{
+			if (callback)
+			{
+				callback(detachedDomNode);
+			}
+			return;
+		}
+
+		if (callback)
+		{
+			detachCallbacks.push(callback);
+		}
+
+		// Repeated calls, including calls from custom element lifecycle callbacks,
+		// share the same cleanup and final DOM node.
+		if (detaching)
+		{
+			return;
+		}
+		detaching = true;
+
+		var stepperShutdown = stepper.__$shutdown;
+
+		// Draw synchronously one last time in case we’re waiting for an animation frame.
+		// If a draw is already running, the animator finishes this draw request afterward.
+		stepper(model, true);
+
+		// Prevent new draw calls from being made.
+		stepper = function() {};
+
+		// Remove event listeners from the DOM.
+		// This is only available in newer versions of elm/browser.
+		// Also note that `_Platform_worker` does not provide it (since there’s no `view`).
+		if (stepperShutdown)
+		{
+			stepperShutdown(didDetachView);
+		}
+		else
+		{
+			didDetachView(null);
+		}
+	};
+
+	function didDetachView(domNode)
+	{
+		// Read the final root only after drawing and cleanup have finished.
+		detachedDomNode = domNode;
+		var callbacks = detachCallbacks;
+		detachCallbacks = [];
+		for (var i = 0; i < callbacks.length; i++)
+		{
+			callbacks[i](domNode);
+		}
+	}
+
+	var stop = function(callback)
+	{
+		if (!stopped)
+		{
+			// Ignore messages immediately, including messages produced by the final draw
+			// or by JavaScript in the completion callback.
+			stopped = true;
+
+			// Stop subscriptions.
+			_Platform_pushEffects(managers, _Platform_batch(_List_Nil), _Platform_batch(_List_Nil));
+			_Platform_drainEffects();
+		}
+
+		detachView(callback);
+	};
+
+	var app = {
+		detachView: detachView,
+		stop: stop
+	};
+
+	if (ports)
+	{
+		app.ports = ports;
+	}
+
+	/**__DEBUG/
+	// The effect manager definitions this app instance currently uses.
+	// `_Platform_effectManagers` is shared by all app instances (and updated
+	// by the first one to hot reload), so we can’t use it to tell what _this_
+	// app instance needs to update.
+	var effectManagers = {};
+	for (var key in _Platform_effectManagers)
+	{
+		effectManagers[key] = _Platform_effectManagers[key];
+	}
+
+	app.hotReload = function(hotReloadData)
+	{
+		// In case the app was stopped during `Elm.hot.reload` (by another app being reloaded).
+		// Otherwise we would set up subscriptions again below.
+		if (stopped)
+		{
+			return;
+		}
+
+		// Remove old subscriptions.
+		_Platform_pushEffects(managers, _Platform_batch(_List_Nil), _Platform_batch(_List_Nil));
+		_Platform_drainEffects();
+
+		// Setup any new effect managers.
+		var newPorts = _Platform_hotReloadEffects(managers, effectManagers, ports, hotReloadData.__$platform_effectManagers, sendToApp);
+		if (!ports && newPorts)
+		{
+			app.ports = newPorts;
+		}
+		ports = newPorts;
+
+		// Replace view, update and subscriptions with implementations from the new code.
+		for (var key in hotReloadData.__$impl)
+		{
+			impl[key] = hotReloadData.__$impl[key];
+		}
+
+		// Set up new subscriptions.
+		_Platform_pushEffects(managers, _Platform_batch(_List_Nil), impl.__$subscriptions(model));
+
+		// Draw synchronously with the new view function.
+		stepper(model, true);
+
+		_Platform_drainEffects();
+	};
+	//*/
+
+	return app;
 }
 
 
@@ -91,10 +273,84 @@ function _Platform_setupEffects(managers, sendToApp)
 		if (manager.__portSetup)
 		{
 			ports = ports || {};
-			ports[key] = manager.__portSetup(key, sendToApp);
+			var data = manager.__portSetup(key, sendToApp);
+			ports[key] = data.__port;
+			managers[key] = _Platform_instantiateManager(
+				data.__init,
+				data.__onEffects,
+				null,
+				manager.__cmdMap,
+				manager.__subMap,
+				sendToApp
+			);
 		}
+		else
+		{
+			managers[key] = _Platform_instantiateManager(
+				manager.__init,
+				manager.__onEffects,
+				manager.__onSelfMsg,
+				manager.__cmdMap,
+				manager.__subMap,
+				sendToApp
+			);
+		}
+	}
 
-		managers[key] = _Platform_instantiateManager(manager, sendToApp);
+	return ports;
+}
+
+
+function _Platform_hotReloadEffects(managers, effectManagers, ports, newEffectManagers, sendToApp)
+{
+	for (var key in newEffectManagers)
+	{
+		var manager = newEffectManagers[key];
+		var existing = effectManagers[key];
+
+		if (manager.__portSetup)
+		{
+			// If a port already exists and is still outgoing or still incoming:
+			if (existing && (manager.__cmdMap && existing.__cmdMap || manager.__subMap && existing.__subMap))
+			{
+				// Update its converter in case it has been changed to let different data through.
+				existing.__converter = manager.__converter;
+			}
+			else
+			{
+				// Otherwise instantiate a new port. JavaScript already subscribed to the old port
+				// won’t get any more data there (since the new Elm code never sends any).
+				// JavaScript trying to send data through the old port won’t achieve anything,
+				// since the new Elm code doesn’t have it in its subscriptions.
+				effectManagers[key] = manager;
+				_Platform_effectManagers[key] = manager;
+				ports = ports || {};
+				var data = manager.__portSetup(key, sendToApp);
+				ports[key] = data.__port;
+				managers[key] = _Platform_instantiateManager(
+					data.__init,
+					data.__onEffects,
+					null,
+					manager.__cmdMap,
+					manager.__subMap,
+					sendToApp
+				);
+			}
+		}
+		else if (!existing)
+		{
+			// Instantiate new, non-port effect managers.
+			effectManagers[key] = manager;
+			_Platform_effectManagers[key] = manager;
+			managers[key] = _Platform_instantiateManager(
+				manager.__init,
+				manager.__onEffects,
+				manager.__onSelfMsg,
+				manager.__cmdMap,
+				manager.__subMap,
+				sendToApp
+			);
+		}
 	}
 
 	return ports;
@@ -113,17 +369,12 @@ function _Platform_createManager(init, onEffects, onSelfMsg, cmdMap, subMap)
 }
 
 
-function _Platform_instantiateManager(info, sendToApp)
+function _Platform_instantiateManager(init, onEffects, onSelfMsg, cmdMap, subMap, sendToApp)
 {
 	var router = {
 		__sendToApp: sendToApp,
 		__selfProcess: undefined
 	};
-
-	var onEffects = info.__onEffects;
-	var onSelfMsg = info.__onSelfMsg;
-	var cmdMap = info.__cmdMap;
-	var subMap = info.__subMap;
 
 	function loop(state)
 	{
@@ -142,7 +393,7 @@ function _Platform_instantiateManager(info, sendToApp)
 		}));
 	}
 
-	return router.__selfProcess = __Scheduler_rawSpawn(A2(__Scheduler_andThen, loop, info.__init));
+	return router.__selfProcess = __Scheduler_rawSpawn(A2(__Scheduler_andThen, loop, init));
 }
 
 
@@ -239,10 +490,25 @@ var _Platform_effectsQueue = [];
 var _Platform_effectsActive = false;
 
 
-function _Platform_enqueueEffects(managers, cmdBag, subBag)
+// Pushing and draining effects are always done together, but are separated into
+// their own functions. The order things need to happen is: push, draw, drain.
+//
+// Push _before_ drawing, since drawing can cause `update` to be called again
+// (via `connectedCallback` of custom elements), and it’s more expected if the
+// first update’s commands are queued before the next. (The nested update drains the
+// queue, running both in order.)
+//
+// Drain _after_ drawing (or after requesting an animation frame for it), since
+// it’s a common thing to call `requestAnimationFrame` in ports to wait for Elm’s draw.
+// That trick is also used by `Browser.Dom.focus` and similar.
+function _Platform_pushEffects(managers, cmdBag, subBag)
 {
 	_Platform_effectsQueue.push({ __managers: managers, __cmdBag: cmdBag, __subBag: subBag });
+}
 
+
+function _Platform_drainEffects()
+{
 	if (_Platform_effectsActive) return;
 
 	_Platform_effectsActive = true;
@@ -363,20 +629,19 @@ var _Platform_outgoingPortMap = F2(function(tagger, value) { return value; });
 function _Platform_setupOutgoingPort(name)
 {
 	var subs = [];
-	var converter = _Platform_effectManagers[name].__converter;
+	var manager = _Platform_effectManagers[name];
 
 	// CREATE MANAGER
 
 	var init = __Process_sleep(0);
 
-	_Platform_effectManagers[name].__init = init;
-	_Platform_effectManagers[name].__onEffects = F3(function(router, cmdList, state)
+	var onEffects = F3(function(router, cmdList, state)
 	{
 		for ( ; cmdList.b; cmdList = cmdList.b) // WHILE_CONS
 		{
 			// grab a separate reference to subs in case unsubscribe is called
 			var currentSubs = subs;
-			var value = __Json_unwrap(converter(cmdList.a));
+			var value = __Json_unwrap(manager.__converter(cmdList.a));
 			for (var i = 0; i < currentSubs.length; i++)
 			{
 				currentSubs[i](value);
@@ -405,8 +670,12 @@ function _Platform_setupOutgoingPort(name)
 	}
 
 	return {
-		subscribe: subscribe,
-		unsubscribe: unsubscribe
+		__init: init,
+		__onEffects: onEffects,
+		__port: {
+			subscribe: subscribe,
+			unsubscribe: unsubscribe
+		}
 	};
 }
 
@@ -439,14 +708,13 @@ var _Platform_incomingPortMap = F2(function(tagger, finalTagger)
 function _Platform_setupIncomingPort(name, sendToApp)
 {
 	var subs = __List_Nil;
-	var converter = _Platform_effectManagers[name].__converter;
+	var manager = _Platform_effectManagers[name];
 
 	// CREATE MANAGER
 
 	var init = __Scheduler_succeed(null);
 
-	_Platform_effectManagers[name].__init = init;
-	_Platform_effectManagers[name].__onEffects = F3(function(router, subList, state)
+	var onEffects = F3(function(router, subList, state)
 	{
 		subs = subList;
 		return init;
@@ -456,7 +724,7 @@ function _Platform_setupIncomingPort(name, sendToApp)
 
 	function send(incomingValue)
 	{
-		var result = A2(__Json_run, converter, __Json_wrap(incomingValue));
+		var result = A2(__Json_run, manager.__converter, __Json_wrap(incomingValue));
 
 		__Result_isOk(result) || __Debug_crash(4, name, result.a);
 
@@ -467,7 +735,11 @@ function _Platform_setupIncomingPort(name, sendToApp)
 		}
 	}
 
-	return { send: send };
+	return {
+		__init: init,
+		__onEffects: onEffects,
+		__port: { send: send }
+	};
 }
 
 
@@ -500,22 +772,170 @@ function _Platform_mergeExportsProd(obj, exports)
 }
 
 
-function _Platform_export__DEBUG(exports)
+function _Platform_export__DEBUG(exports, fingerprints)
 {
-	scope['Elm']
-		? _Platform_mergeExportsDebug('Elm', scope['Elm'], exports)
-		: scope['Elm'] = exports;
+	// Remember that it is possible to have both `--optimize` and non-optimize scripts on the same page.
+	// Scripts in `--optimize` define `Elm` but not `Elm.hot`.
+	if (!scope['Elm'] || !scope['Elm'].hot)
+	{
+		// Use `defineProperty` to make `.hot` non-enumerable, so that a for-in loop on `scope['Elm']`
+		// only includes Elm modules. We use that below, and end user code might depend on it too.
+		scope['Elm'] = Object.defineProperty(scope['Elm'] || {}, 'hot', {
+			value: {
+				// Usage example:
+				//     const f = new Function(newCompiledElmCodeAsString);
+				//     const newScope = {};
+				//     f.call(newScope);
+				//     const { incompatible } = Elm.hot.reload(newScope);
+				//     if (incompatible.length > 0) {
+				//         window.location.reload();
+				//     }
+				reload: function(newScope)
+				{
+					// Update Elm modules. No fingerprints check is needed here.
+					// New `init` calls will give the latest app type.
+					_Platform_mergeExportsHotReload(scope['Elm'], newScope['Elm']);
+
+					// Update hot reload data.
+					for (var key in newScope['Elm'].hot.__hotReloadData)
+					{
+						scope['Elm'].hot.__hotReloadData[key] = newScope['Elm'].hot.__hotReloadData[key];
+					}
+
+					// Make the _new_ code push to the _old_ list of running apps,
+					// and read hot reload data from the _old_ dict (which is always merged with the latest above).
+					var runningApps = newScope['Elm'].hot.__runningApps = scope['Elm'].hot.__runningApps;
+					newScope['Elm'].hot.__hotReloadData = scope['Elm'].hot.__hotReloadData;
+
+					// Make the _new_ code use the scheduler from the _original_ code. It uses local state,
+					// and the scheduling depends on there being a single queue.
+					// Note: We use the original scheduler (rather than the latest), so that we don’t need to keep
+					// reference to all hot reloaded versions of the code around (preventing garbage collection).
+					newScope['Elm'].hot.__setSchedulerEnqueue(scope['Elm'].hot.__schedulerEnqueue);
+
+					// Reload all compatible running Elm app instances. Loop over a copy, since reloading an app draws,
+					// and code running during drawing (custom elements) could stop an app, which removes
+					// it from `runningApps`. That would otherwise make us skip the next app.
+					// Older compiler versions don’t pass fingerprints, so default to an empty object here.
+					// Note that in the worst case, there can be a mix of compilers used on the same page.
+					var newFingerprints = newScope['Elm'].hot.__fingerprints || {};
+					var incompatible = [];
+					var currentRunningApps = runningApps.slice();
+					for (var i = 0; i < currentRunningApps.length; i++)
+					{
+						var runningApp = currentRunningApps[i];
+
+						// The fingerprint is a hash of the app’s `main` type. If it changes,
+						// the app is incompatible and cannot be hot reloaded safely.
+						// Older compiler versions don’t pass fingerprints. Then we can’t know
+						// if hot reloading is safe – we just have to go for it.
+						var newFingerprint = newFingerprints[runningApp.__moduleName];
+						if (newFingerprint !== undefined && newFingerprint !== runningApp.__fingerprint)
+						{
+							incompatible.push({ app: runningApp.__app, moduleName: runningApp.__moduleName });
+						}
+						else
+						{
+							runningApp.__reload();
+						}
+					}
+					return { incompatible: incompatible };
+				},
+				__runningApps: [],
+				__hotReloadData: {},
+				__fingerprints: fingerprints,
+				__schedulerEnqueue: __Scheduler_enqueue,
+				__setSchedulerEnqueue: function(enqueue)
+				{
+					__Scheduler_enqueue = enqueue;
+				}
+			}
+		});
+	}
+	else
+	{
+		// Another non-optimize script on the page has already created `Elm.hot`. Use the scheduler of that script,
+		// since `Elm.hot.reload` points hot reloaded code to it (see above). Otherwise, the original code of this script
+		// would use its own scheduler, while hot reloaded code of this script would use the other script’s scheduler.
+		__Scheduler_enqueue = scope['Elm'].hot.__schedulerEnqueue;
+	}
+
+	// Older compiler versions don’t pass fingerprints, so default to an empty object here.
+	_Platform_mergeExportsDebug('Elm', scope['Elm'], exports, fingerprints || {});
 }
 
 
-function _Platform_mergeExportsDebug(moduleName, obj, exports)
+function _Platform_mergeExportsDebug(moduleName, obj, exports, fingerprints)
 {
 	for (var name in exports)
 	{
-		(name in obj)
-			? (name == 'init')
-				? __Debug_crash(6, moduleName)
-				: _Platform_mergeExportsDebug(moduleName + '.' + name, obj[name], exports[name])
+		var exp = exports[name];
+		if (name == 'init')
+		{
+			if (name in obj)
+			{
+				__Debug_crash(6, moduleName);
+			}
+			else if (exp.hotReloadData) // Older versions of elm/browser and elm/virtual-dom don’t provide this value.
+			{
+				obj[name] = _Platform_wrapInit(moduleName, exp, fingerprints[moduleName.slice('Elm.'.length)]);
+				scope['Elm'].hot.__hotReloadData[moduleName] = exp.hotReloadData;
+				delete exp.hotReloadData;
+			}
+			else
+			{
+				obj[name] = exp;
+			}
+		}
+		else
+		{
+			_Platform_mergeExportsDebug(moduleName + '.' + name, obj[name] || (obj[name] = {}), exp, fingerprints);
+		}
+	}
+}
+
+
+function _Platform_mergeExportsHotReload(obj, exports)
+{
+	for (var name in exports)
+	{
+		(name in obj && name != 'init')
+			? _Platform_mergeExportsHotReload(obj[name], exports[name])
 			: (obj[name] = exports[name]);
 	}
+}
+
+
+function _Platform_wrapInit(moduleName, init, fingerprint)
+{
+	return function(args)
+	{
+		var app = init(args);
+
+		var hotReload = app.hotReload;
+		delete app.hotReload;
+		var runningApp = {
+			__app: app,
+			__moduleName: moduleName.slice('Elm.'.length),
+			__fingerprint: fingerprint,
+			__reload: function()
+			{
+				hotReload(scope['Elm'].hot.__hotReloadData[moduleName]);
+			}
+		};
+		scope['Elm'].hot.__runningApps.push(runningApp);
+
+		var stop = app.stop;
+		app.stop = function(callback)
+		{
+			var index = scope['Elm'].hot.__runningApps.indexOf(runningApp);
+			if (index !== -1)
+			{
+				scope['Elm'].hot.__runningApps.splice(index, 1);
+			}
+			stop(callback);
+		};
+
+		return app;
+	};
 }
