@@ -600,6 +600,7 @@ foldr =
     any isDigit "90210" == True
     any isDigit "R2-D2" == True
     any isDigit "heart" == False
+    any isDigit "" == False
 -}
 any : (Char -> Bool) -> String -> Bool
 any =
@@ -611,6 +612,7 @@ any =
     all isDigit "90210" == True
     all isDigit "R2-D2" == False
     all isDigit "heart" == False
+    all isDigit "" == True
 -}
 all : (Char -> Bool) -> String -> Bool
 all =
