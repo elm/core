@@ -5,6 +5,15 @@ module Bitwise exposing
 
 {-| Library for [bitwise operations](https://en.wikipedia.org/wiki/Bitwise_operation).
 
+When compiled to JavaScript, these operations use only the low 32 bits of
+each value. For example, `4294967297` is `2^32 + 1`, so dropping the high bit
+leaves just `1`.
+
+    or 0 4294967297 == 1
+
+Results are signed 32-bit integers, except that `shiftRightZfBy` returns an
+unsigned 32-bit integer.
+
 # Basic Operations
 @docs and, or, xor, complement
 
