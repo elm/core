@@ -833,9 +833,11 @@ isInfinite =
 
 
 {-| Function composition, passing results along in the suggested direction. For
-example, the following code checks if the square root of a number is odd:
+example, the following code checks if a list has an odd number of elements:
 
-    not << isEven << sqrt
+    isEven n = modBy 2 n == 0
+
+    hasOddLength = not << isEven << List.length
 
 You can think of this operator as equivalent to the following:
 
@@ -843,7 +845,7 @@ You can think of this operator as equivalent to the following:
 
 So our example expands out to something like this:
 
-    \n -> not (isEven (sqrt n))
+    \xs -> not (isEven (List.length xs))
 -}
 composeL : (b -> c) -> (a -> b) -> (a -> c)
 composeL g f x =
@@ -851,9 +853,11 @@ composeL g f x =
 
 
 {-| Function composition, passing results along in the suggested direction. For
-example, the following code checks if the square root of a number is odd:
+example, the following code checks if a list has an odd number of elements:
 
-    sqrt >> isEven >> not
+    isEven n = modBy 2 n == 0
+
+    hasOddLength = List.length >> isEven >> not
 
 -}
 composeR : (a -> b) -> (b -> c) -> (a -> c)
