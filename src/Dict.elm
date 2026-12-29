@@ -604,7 +604,11 @@ toList dict =
   foldr (\key value list -> (key,value) :: list) [] dict
 
 
-{-| Convert an association list into a dictionary. -}
+{-| Convert an association list into a dictionary.
+If a key appears more than once, the last value wins.
+
+    fromList [("x",1), ("y",3), ("x",2)] == fromList [("x",2), ("y",3)]
+-}
 fromList : List (comparable,v) -> Dict comparable v
 fromList assocs =
   List.foldl (\(key,value) dict -> insert key value dict) empty assocs
